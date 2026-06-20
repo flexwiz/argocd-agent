@@ -28,6 +28,9 @@ import (
 
 	grpcprom "github.com/grpc-ecosystem/go-grpc-middleware/providers/prometheus"
 
+	openapi_v2 "github.com/google/gnostic-models/openapiv2"
+	"google.golang.org/protobuf/proto"
+
 	"github.com/argoproj-labs/argocd-agent/internal/argocd/cluster"
 	"github.com/argoproj-labs/argocd-agent/internal/auth"
 	"github.com/argoproj-labs/argocd-agent/internal/backend"
@@ -553,6 +556,26 @@ func NewServer(ctx context.Context, kubeClient *kube.KubernetesClient, namespace
 				[]string{"get"},
 				s.proxyVersion,
 			),
+			// Minimal OpenAPI schema so Argo CD's cluster cache can build for
+			// agent-managed clusters. The resource proxy does not (yet) forward
+			// the bulk /openapi/v2 endpoint to the agent (processResourceRequest
+			// is GVR-based), so an unmatched request returns 400 and the cluster
+			// stays "Unknown". An empty-but-valid v2 document lets the cache
+			// proceed (degraded, schemaless diffing). Flexwiz downstream patch on
+			// top of main, pending upstream openapi support.
+			resourceproxy.WithRequestMatcher(
+				`^/openapi/v2$`,
+				[]string{"get"},
+				s.proxyOpenAPI,
+			),
+			// Minimal OpenAPI v3 discovery (Argo CD's recent gitops-engine queries
+			// /openapi/v3). An empty discovery document (no group schemas) is a
+			// valid 200 so the cluster cache stops failing on the bulk schema.
+			resourceproxy.WithRequestMatcher(
+				`^/openapi/v3$`,
+				[]string{"get"},
+				s.proxyOpenAPIV3,
+			),
 
 			resourceproxy.WithLogger(s.options.resourceProxyLogger),
 
@@ -660,6 +683,52 @@ func (s *Server) proxyVersion(w http.ResponseWriter, r *http.Request, params res
 	_, err = w.Write(version)
 	if err != nil {
 		log().Errorf("Could not write K8s version to client: %v", err)
+	}
+}
+
+// proxyOpenAPI returns a minimal, valid OpenAPI v2 document. Argo CD's cluster
+// cache loads /openapi/v2 to build its schema; the resource proxy does not yet
+// forward this bulk endpoint to the agent, so without this handler the request
+// falls through to a 400 and the agent-managed cluster stays "Unknown". An
+// empty-but-valid document lets the cache build (degraded, schemaless diffing)
+// so the cluster reports a real sync/health status. Flexwiz downstream patch on
+// top of main, pending upstream support for proxying the OpenAPI endpoint.
+func (s *Server) proxyOpenAPI(w http.ResponseWriter, r *http.Request, params resourceproxy.Params) {
+	doc := &openapi_v2.Document{
+		Swagger: "2.0",
+		Info: &openapi_v2.Info{
+			Title:   "Kubernetes",
+			Version: "v1.28.5+argocd-agent",
+		},
+		Paths:       &openapi_v2.Paths{},
+		Definitions: &openapi_v2.Definitions{},
+	}
+	body, err := proto.Marshal(doc)
+	if err != nil {
+		log().Errorf("Could not marshal OpenAPI document: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	// NB: use application/octet-stream rather than the canonical
+	// "application/com.github.proto-openapi.spec.v2@v1.0+protobuf": the latter's
+	// "@v1.0" makes client-go's mime.ParseMediaType fail ("unexpected content
+	// after media subtype"). OpenAPISchema() proto.Unmarshals the raw body
+	// regardless of the response content type, so octet-stream is safe.
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(body); err != nil {
+		log().Errorf("Could not write OpenAPI document to client: %v", err)
+	}
+}
+
+// proxyOpenAPIV3 returns an empty OpenAPI v3 discovery document. Recent Argo CD
+// queries /openapi/v3; an empty (but valid) discovery lets the cluster cache
+// build instead of failing on a 400. Flexwiz downstream patch, see proxyOpenAPI.
+func (s *Server) proxyOpenAPIV3(w http.ResponseWriter, r *http.Request, params resourceproxy.Params) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write([]byte(`{"paths":{}}`)); err != nil {
+		log().Errorf("Could not write OpenAPI v3 discovery to client: %v", err)
 	}
 }
 
